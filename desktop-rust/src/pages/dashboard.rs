@@ -1,4 +1,5 @@
 //! Dashboard page: Ringkasan Apotek (mirrors the original PySide6 dashboard layout).
+use crate::api::ApiError;
 use crate::theme::Palette;
 use crate::ui::*;
 use eframe::egui::{self, Pos2, Rect, RichText, Stroke};
@@ -11,6 +12,8 @@ pub struct DashboardPage {
     rx: Option<Rx>,
     act_rx: Option<Rx>,
     proc_rx: Option<Rx>,
+    ai_rx: Option<Rx>,
+    ai_entry: Option<i64>,
     activities: Option<Vec<Value>>,
     show_acts: bool,
     show_period: bool,
@@ -27,6 +30,8 @@ impl DashboardPage {
             rx: None,
             act_rx: None,
             proc_rx: None,
+            ai_rx: None,
+            ai_entry: None,
             activities: None,
             show_acts: false,
             show_period: false,
@@ -50,6 +55,50 @@ impl DashboardPage {
     fn load_activities(&mut self, cx: &mut PageCtx) {
         let api = cx.api.clone();
         self.act_rx = Some(spawn(cx.egui_ctx, move || api.get("/activities?page_size=60")));
+    }
+
+    fn find_ai_script() -> Option<std::path::PathBuf> {
+        let mut candidates = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() { candidates.push(cwd.join("ai_bridge.py")); }
+        if let Ok(exe) = std::env::current_exe() {
+            for anc in exe.ancestors() {
+                candidates.push(anc.join("ai_bridge.py"));
+                candidates.push(anc.join("app").join("ai_bridge.py"));
+            }
+        }
+        candidates.into_iter().find(|p| p.exists())
+    }
+
+    fn run_ai_analysis(&mut self, cx: &mut PageCtx) {
+        let Some(script) = Self::find_ai_script() else {
+            cx.toast("File ai_bridge.py tidak ditemukan.", true);
+            return;
+        };
+        let folder = rfd::FileDialog::new().pick_folder();
+        let Some(folder) = folder else { return; };
+        self.processing = true;
+        let egui_ctx = cx.egui_ctx.clone();
+        let script_clone = script.clone();
+        let folder_str = folder.to_string_lossy().to_string();
+        self.ai_rx = Some(spawn(cx.egui_ctx, move || {
+            let output = std::process::Command::new("python")
+                .arg(&script_clone)
+                .arg("analyze")
+                .arg(&folder_str)
+                .output()
+                .map_err(|e| ApiError::new(format!("Gagal menjalankan Python: {e}"), None))?;
+            if !output.status.success() {
+                let msg = String::from_utf8_lossy(&output.stderr).to_string();
+                return Err(ApiError::new(if msg.trim().is_empty() { "Analisis AI gagal.".to_string() } else { msg }, None));
+            }
+            let text = String::from_utf8_lossy(&output.stdout);
+            let v: Value = serde_json::from_str(text.trim()).map_err(|e| ApiError::new(format!("Respons AI tidak valid: {e}"), None))?;
+            if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                return Err(ApiError::new(err.to_string(), None));
+            }
+            Ok(v)
+        }));
+        let _ = egui_ctx;
     }
 
     fn collect_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -142,6 +191,16 @@ impl DashboardPage {
                 Err(e) => { cx.report(Err(e)); }
             }
         }
+        if let Some(res) = poll(&mut self.ai_rx, cx.egui_ctx) {
+            match res {
+                Ok(v) => {
+                    self.ai_entry = v.get("entry").and_then(|x| x.as_i64());
+                    if let Some(d) = v.get("data") { self.data = Some(d.clone()); }
+                    cx.toast("Analisis AI selesai.", false);
+                }
+                Err(e) => { cx.report(Err(e)); }
+            }
+        }
         let pal = cx.pal;
         let busy = is_pending(&self.rx);
 
@@ -154,7 +213,7 @@ impl DashboardPage {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 6.0);
                 if cx.is_admin {
                     if ui.add_enabled(!self.processing, compact_btn("Analisis AI")).clicked() {
-                        self.pick_and_process(cx, true);
+                        self.run_ai_analysis(cx);
                     }
                     if ui.add_enabled(!self.processing, compact_btn("Impor data")).clicked() {
                         self.pick_and_process(cx, false);
