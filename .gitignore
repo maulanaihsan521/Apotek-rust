@@ -93,3 +93,7 @@ ringkasan.json
 **/Data Penjualan Perhari/
 *.sqlite3
 *.sqlite3-*
+
+paket-apotek-rust/
+Apotek-Rust-Paket.zip
+target/
